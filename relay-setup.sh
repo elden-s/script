@@ -8,7 +8,7 @@
 #                     - anything else      -> upstream TCP (e.g. VLESS-Reality)
 #   2. realm        : single-port UDP forwarding (e.g. Hysteria2)
 #   3. Tailscale    : joins your control server, enables Peer Relay
-#   4. derper       : self-hosted DERP with --verify-clients
+#   4. derper       : self-hosted DERP with --verify-clients (cert via certbot)
 #   5. Kernel       : BBR + fq
 #   6. Post-deploy connectivity tests with a summary report
 #
@@ -24,7 +24,7 @@
 # =============================================================================
 set -euo pipefail
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.2.0"
 STATE_DIR="/etc/relay-setup"
 ANSWERS="${STATE_DIR}/answers.env"
 TITLE="Relay VPS Setup v${SCRIPT_VERSION}"
@@ -255,7 +255,28 @@ if [[ ! -x /usr/local/go/bin/go ]] || [[ "$(/usr/local/go/bin/go version | awk '
 fi
 GOBIN=/usr/local/bin HOME=/root /usr/local/go/bin/go install tailscale.com/cmd/derper@latest
 
-mkdir -p /var/lib/derper/certs
+# derper only serves TLS on a non-443 port in "manual" cert mode, so the
+# certificate is obtained by certbot (HTTP-01 on port 80) and handed to derper.
+log "Obtaining DERP certificate with certbot (HTTP-01, port 80)"
+apt-get install -y -qq certbot >/dev/null
+mkdir -p /var/lib/derper/certs /etc/letsencrypt/renewal-hooks/deploy
+cat >/etc/letsencrypt/renewal-hooks/deploy/derper.sh <<EOF
+#!/bin/sh
+# Copy renewed certificate to derper's manual cert dir and restart derper
+install -m 600 /etc/letsencrypt/live/${DERP_HOST}/fullchain.pem /var/lib/derper/certs/${DERP_HOST}.crt
+install -m 600 /etc/letsencrypt/live/${DERP_HOST}/privkey.pem   /var/lib/derper/certs/${DERP_HOST}.key
+systemctl restart derper 2>/dev/null || true
+EOF
+chmod 755 /etc/letsencrypt/renewal-hooks/deploy/derper.sh
+CERT_OK=0
+if certbot certonly --standalone --non-interactive --agree-tos --register-unsafely-without-email \
+     --keep-until-expiring -d "$DERP_HOST"; then
+  RENEWED_LINEAGE="/etc/letsencrypt/live/${DERP_HOST}" /etc/letsencrypt/renewal-hooks/deploy/derper.sh
+  CERT_OK=1
+else
+  warn "certbot failed: check that ${DERP_HOST} points here and TCP 80 is open in the provider firewall"
+fi
+
 cat >/etc/systemd/system/derper.service <<EOF
 [Unit]
 Description=Tailscale DERP server (verify-clients)
@@ -267,7 +288,7 @@ Requires=tailscaled.service
 ExecStart=/usr/local/bin/derper \\
   -hostname ${DERP_HOST} \\
   -a 127.0.0.1:${DERP_LOCAL_PORT} \\
-  -certmode letsencrypt -certdir /var/lib/derper/certs \\
+  -certmode manual -certdir /var/lib/derper/certs \\
   -http-port -1 \\
   -stun -stun-port ${STUN_PORT} \\
   -verify-clients
@@ -378,9 +399,11 @@ else
   bad "Tailscale state: ${TS_STATE:-unknown}"
 fi
 
-# 4. DERP via 443 SNI + certificate (first issuance may take a while; retry 90 s)
+# 4. DERP via 443 SNI + certificate
+if [[ "$CERT_OK" == 1 ]]; then ok "Certificate for ${DERP_HOST} obtained (certbot, auto-renew via certbot.timer)"
+else bad "No certificate for ${DERP_HOST} (certbot failed; TCP 80 must be open, DNS must point here)"; fi
 DERP_CODE=""
-for _ in $(seq 1 18); do
+for _ in $(seq 1 6); do
   DERP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 \
                --resolve "${DERP_HOST}:443:127.0.0.1" "https://${DERP_HOST}/derp/probe" || true)"
   [[ "$DERP_CODE" =~ ^2 ]] && break
@@ -444,6 +467,7 @@ REPORT="/root/relay-setup-report.txt"
   echo
   echo "--- Open these in your provider's firewall / security group ---"
   echo "  TCP 443                 upstream TCP + DERP"
+  echo "  TCP 80                  certificate issuance / renewal (certbot)"
   echo "  UDP ${STUN_PORT}                STUN"
   echo "  UDP ${RELAY_PORT}               Peer Relay"
   echo "  UDP ${HY2_LISTEN_PORT}               UDP forward"
