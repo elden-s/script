@@ -7,7 +7,7 @@
 Debian 12/13 或 Ubuntu 22.04/24.04，以 root 运行：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/<用户>/<仓库>/main/relay-setup.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/elden-s/script/main/relay-setup.sh)
 ```
 
 脚本会以向导方式逐项询问所需信息，不含任何预置的个人配置。
