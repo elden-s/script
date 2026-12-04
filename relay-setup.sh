@@ -7,6 +7,8 @@
 #                     - SNI = DERP hostname -> local derper
 #                     - anything else      -> upstream TCP (e.g. VLESS-Reality)
 #   2. realm        : single-port UDP forwarding (e.g. Hysteria2)
+#                     + optional UDP port hopping (nftables redirect of a
+#                       port range to the forward port)
 #   3. Tailscale    : joins your control server, enables Peer Relay
 #   4. derper       : self-hosted DERP with --verify-clients (cert via certbot)
 #   5. Kernel       : BBR + fq
@@ -20,11 +22,11 @@
 # and reused as defaults on the next run.
 # Environment variables can pre-fill answers: HS_URL TS_HOSTNAME TS_TAGS
 #   RELAY_PORT DERP_HOST DERP_LOCAL_PORT STUN_PORT UPSTREAM_TCP
-#   HY2_LISTEN_PORT HY2_UPSTREAM NGINX_RESOLVERS TS_AUTHKEY
+#   HY2_LISTEN_PORT HY2_UPSTREAM HY2_HOP_RANGE NGINX_RESOLVERS TS_AUTHKEY
 # =============================================================================
 set -euo pipefail
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.3.0"
 STATE_DIR="/etc/relay-setup"
 ANSWERS="${STATE_DIR}/answers.env"
 TITLE="Relay VPS Setup v${SCRIPT_VERSION}"
@@ -95,13 +97,21 @@ is_hostport() { [[ "$1" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] && is_port "${1##*:}"; }
 is_name()     { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; }
 is_tags()     { [[ -z "$1" || "$1" =~ ^tag:[a-z0-9-]+(,tag:[a-z0-9-]+)*$ ]]; }
 is_ips()      { [[ "$1" =~ ^[0-9a-fA-F.:\ ]+$ ]]; }
+# Port range "start-end" (or "start:end"), start < end; empty = disabled
+is_range()    {
+  [[ -z "$1" ]] && return 0
+  [[ "$1" =~ ^([0-9]+)[-:]([0-9]+)$ ]] || return 1
+  local a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[2]}"   # copy: is_port resets BASH_REMATCH
+  is_port "$a" && is_port "$b" && (( 10#$a < 10#$b ))
+}
+in_range()    { [[ -n "$2" ]] && (( $1 >= ${2%-*} && $1 <= ${2#*-} )); }
 
 # ----------------------------- Wizard -----------------------------
 whiptail --title "$TITLE" --yesno \
 "This wizard will deploy on this VPS:
 
   * nginx    : TCP 443 split by SNI (DERP / upstream TCP pass-through)
-  * realm    : single-port UDP forwarding (e.g. Hysteria2)
+  * realm    : UDP forwarding (e.g. Hysteria2), optional port hopping
   * Tailscale: join your control server and enable Peer Relay
   * derper   : self-hosted DERP (serves only your own tailnet)
   * BBR, plus connectivity tests after deployment
@@ -111,40 +121,45 @@ must already point to this server's public IP.
 
 Continue?" 20 $W || cancelled
 
-ask HS_URL "1/9 Control server" \
+ask HS_URL "1/10 Control server" \
 "Headscale (or Tailscale) control server URL.\nExample: https://hs.example.com" \
 "${HS_URL:-https://}" is_url
 
-ask_secret TS_AUTHKEY "2/9 Pre-auth key" \
+ask_secret TS_AUTHKEY "2/10 Pre-auth key" \
 "Pre-auth key from Headplane / headscale.\nLeave empty to log in manually via a printed URL.\nThis value is never written to disk."
 
-ask TS_HOSTNAME "3/9 Node name" \
+ask TS_HOSTNAME "3/10 Node name" \
 "Name of this node in the tailnet\n(lowercase letters, digits, hyphens):" \
 "${TS_HOSTNAME:-relay-$(hostname -s | tr 'A-Z_' 'a-z-' | cut -c1-20)}" is_name
 
-ask TS_TAGS "4/9 Node tags" \
+ask TS_TAGS "4/10 Node tags" \
 "Tags to advertise (comma-separated; must exist in ACL tagOwners).\nPeer Relay grants usually target a tag, e.g. tag:relay\nMay be left empty." \
 "${TS_TAGS:-tag:relay}" is_tags
 
-ask RELAY_PORT "5/9 Peer Relay port" \
+ask RELAY_PORT "5/10 Peer Relay port" \
 "UDP port for Tailscale Peer Relay:" \
 "${RELAY_PORT:-40000}" is_port
 
-ask DERP_HOST "6/9 DERP hostname" \
+ask DERP_HOST "6/10 DERP hostname" \
 "Hostname for DERP (certificate is issued automatically;\nmust already resolve to this server).\nExample: derp.example.com" \
 "${DERP_HOST:-}" is_domain
 
-ask UPSTREAM_TCP "7/9 Upstream TCP" \
+ask UPSTREAM_TCP "7/10 Upstream TCP" \
 "Where non-DERP traffic on port 443 is forwarded (host:port).\nExample: vless.example.com:443\n(Reality handshakes pass through untouched; no keys stored here)" \
 "${UPSTREAM_TCP:-}" is_hostport
 
-ask HY2_UPSTREAM "8/9 Upstream UDP" \
+ask HY2_UPSTREAM "8/10 Upstream UDP" \
 "UDP forwarding target (host:port), usually the Hysteria2 server's\nreal listening port (not the port-hopping range).\nExample: hy2.example.com:12345" \
 "${HY2_UPSTREAM:-}" is_hostport
 
-ask HY2_LISTEN_PORT "9/9 Local UDP port" \
+ask HY2_LISTEN_PORT "9/10 Local UDP port" \
 "Public UDP port on this server that clients connect to:" \
 "${HY2_LISTEN_PORT:-20443}" is_port
+
+ask HY2_HOP_RANGE "10/10 UDP port hopping" \
+"Optional port-hopping range for Hysteria2 clients, e.g. 46000-47999.\nAll UDP ports in the range are redirected to port ${HY2_LISTEN_PORT}.\nClients then use server_ports + hop_interval. Leave empty to disable." \
+"${HY2_HOP_RANGE:-}" is_range
+HY2_HOP_RANGE="${HY2_HOP_RANGE/:/-}"
 
 # Advanced options
 DERP_LOCAL_PORT="${DERP_LOCAL_PORT:-8443}"
@@ -168,6 +183,11 @@ for p in "$RELAY_PORT" "$STUN_PORT" "$HY2_LISTEN_PORT"; do
   n=0; for q in "$RELAY_PORT" "$STUN_PORT" "$HY2_LISTEN_PORT"; do [[ $p == "$q" ]] && n=$((n+1)); done
   (( n == 1 )) || die "Duplicate UDP ports: Relay=${RELAY_PORT} STUN=${STUN_PORT} Forward=${HY2_LISTEN_PORT}"
 done
+# The hopping range must not swallow other UDP services on this host
+# (41641 is tailscaled's default direct-connection port)
+for p in "$RELAY_PORT" "$STUN_PORT" 41641; do
+  in_range "$p" "$HY2_HOP_RANGE" && die "UDP port ${p} lies inside the hopping range ${HY2_HOP_RANGE}; choose another range"
+done
 
 whiptail --title "Confirm" --yesno \
 "Control server : ${HS_URL}
@@ -178,8 +198,9 @@ Peer Relay     : UDP ${RELAY_PORT}
 DERP hostname  : ${DERP_HOST}
 Upstream TCP   : 443 -> ${UPSTREAM_TCP}
 Upstream UDP   : ${HY2_LISTEN_PORT} -> ${HY2_UPSTREAM}
+Port hopping   : ${HY2_HOP_RANGE:-disabled}$([[ -n $HY2_HOP_RANGE ]] && echo " -> ${HY2_LISTEN_PORT}")
 
-Start deployment?" 18 $W || cancelled
+Start deployment?" 19 $W || cancelled
 clear
 
 # Save answers (without the auth key)
@@ -195,6 +216,7 @@ STUN_PORT='${STUN_PORT}'
 UPSTREAM_TCP='${UPSTREAM_TCP}'
 HY2_LISTEN_PORT='${HY2_LISTEN_PORT}'
 HY2_UPSTREAM='${HY2_UPSTREAM}'
+HY2_HOP_RANGE='${HY2_HOP_RANGE}'
 NGINX_RESOLVERS='${NGINX_RESOLVERS}'
 EOF
 umask 022
@@ -336,6 +358,45 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 EOF
 
+# ----------------------------- UDP port hopping -----------------------------
+# Own nftables table, loaded by a oneshot unit. nftables.service is NOT enabled:
+# its default config flushes the whole ruleset, including Tailscale's rules.
+if [[ -n "$HY2_HOP_RANGE" ]]; then
+  log "Configuring UDP port hopping ${HY2_HOP_RANGE} -> ${HY2_LISTEN_PORT}"
+  command -v nft >/dev/null || apt-get install -y -qq nftables >/dev/null
+  NFT_BIN="$(command -v nft)"
+  cat >/etc/hy2-hop.nft <<EOF
+table inet hy2hop
+delete table inet hy2hop
+table inet hy2hop {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    udp dport ${HY2_HOP_RANGE} redirect to :${HY2_LISTEN_PORT}
+  }
+}
+EOF
+  "$NFT_BIN" -c -f /etc/hy2-hop.nft || die "nftables rule check failed (/etc/hy2-hop.nft)"
+  cat >/etc/systemd/system/hy2-hop.service <<EOF
+[Unit]
+Description=UDP port hopping (${HY2_HOP_RANGE} -> ${HY2_LISTEN_PORT})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${NFT_BIN} -f /etc/hy2-hop.nft
+ExecStop=${NFT_BIN} delete table inet hy2hop
+
+[Install]
+WantedBy=multi-user.target
+EOF
+elif [[ -f /etc/systemd/system/hy2-hop.service ]]; then
+  log "Port hopping disabled: removing previous rules"
+  systemctl disable --now hy2-hop >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/hy2-hop.service /etc/hy2-hop.nft
+fi
+
 # ----------------------------- nginx stream -----------------------------
 log "Configuring nginx (SNI split on 443)"
 rm -f /etc/nginx/sites-enabled/default
@@ -368,6 +429,10 @@ log "Starting services"
 systemctl daemon-reload
 systemctl enable derper realm nginx >/dev/null
 systemctl restart derper realm nginx
+if [[ -n "$HY2_HOP_RANGE" ]]; then
+  systemctl enable hy2-hop >/dev/null
+  systemctl restart hy2-hop
+fi
 
 # ============================= Tests =============================
 log "Running connectivity tests"
@@ -388,6 +453,20 @@ ss -ltn | grep -q "127.0.0.1:${DERP_LOCAL_PORT} " && ok "derper listening on 127
 ss -lun | grep -q ":${STUN_PORT} "                 && ok "STUN UDP ${STUN_PORT} listening"            || bad "STUN UDP ${STUN_PORT} not listening"
 ss -lun | grep -q ":${HY2_LISTEN_PORT} "           && ok "UDP forward ${HY2_LISTEN_PORT} listening"   || bad "UDP forward ${HY2_LISTEN_PORT} not listening"
 ss -lun | grep -q ":${RELAY_PORT} "                && ok "Peer Relay UDP ${RELAY_PORT} listening"     || bad "Peer Relay UDP ${RELAY_PORT} not listening"
+
+# 2b. Port hopping
+if [[ -n "$HY2_HOP_RANGE" ]]; then
+  if systemctl is-active --quiet hy2-hop \
+     && nft list table inet hy2hop 2>/dev/null | grep -q "udp dport ${HY2_HOP_RANGE} redirect to :${HY2_LISTEN_PORT}"; then
+    ok "Port hopping active: UDP ${HY2_HOP_RANGE} -> ${HY2_LISTEN_PORT}"
+  else
+    bad "Port hopping rule missing (systemctl status hy2-hop; nft list table inet hy2hop)"
+  fi
+  systemctl is-enabled --quiet hy2-hop && ok "Port hopping survives reboot (hy2-hop enabled)" \
+                                       || bad "hy2-hop is not enabled at boot"
+  systemctl is-enabled --quiet nftables 2>/dev/null \
+    && note "nftables.service is enabled; its default config flushes all rules (incl. Tailscale's) at boot"
+fi
 
 # 3. Tailscale
 TS_STATE="$(ts_state)"
@@ -449,6 +528,7 @@ else
   bad "Upstream UDP host ${HY_HOST} does not resolve"
 fi
 note "UDP forwarding (Hy2) must be verified with a client at ${PUBLIC_IP:-<this IP>}:${HY2_LISTEN_PORT}"
+[[ -n "$HY2_HOP_RANGE" ]] && note "Verify hopping: tcpdump -ni any 'udp dst portrange ${HY2_HOP_RANGE}' (destination port should change every hop_interval)"
 
 # 7. DERP DNS
 if [[ -n "$PUBLIC_IP" && "$DERP_IP" == "$PUBLIC_IP" ]]; then
@@ -471,10 +551,16 @@ REPORT="/root/relay-setup-report.txt"
   echo "  UDP ${STUN_PORT}                STUN"
   echo "  UDP ${RELAY_PORT}               Peer Relay"
   echo "  UDP ${HY2_LISTEN_PORT}               UDP forward"
+  [[ -n "$HY2_HOP_RANGE" ]] && echo "  UDP ${HY2_HOP_RANGE}         port hopping"
   echo
   echo "--- New client nodes ---"
   echo "  TCP node: server=${PUBLIC_IP:-<this IP>} port=443, other settings same as the original node"
-  echo "  UDP node: server=${PUBLIC_IP:-<this IP>} port=${HY2_LISTEN_PORT} (single port), other settings same as the original node"
+  if [[ -n "$HY2_HOP_RANGE" ]]; then
+    echo "  UDP node: server=${PUBLIC_IP:-<this IP>} server_ports=[\"${HY2_HOP_RANGE/-/:}\"] hop_interval=30s"
+    echo "            (or single port ${HY2_LISTEN_PORT}), other settings same as the original node"
+  else
+    echo "  UDP node: server=${PUBLIC_IP:-<this IP>} port=${HY2_LISTEN_PORT} (single port), other settings same as the original node"
+  fi
   echo
   echo "--- Control server side (one-time) ---"
   echo "  DERP map: hostname=${DERP_HOST} derpport=443 stunport=${STUN_PORT}"
